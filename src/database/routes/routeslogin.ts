@@ -7,6 +7,7 @@ import { authsession } from "../../utility/authsession";
 import { AdminPasswordController } from "../../controllers/AdminPasswordController";
 import { AccountController } from "../../controllers/AccountController";
 import { AdminRunProntoPagoController } from "../../controllers/admin-run-pronto-pago-controller";
+import { AdminBackfillAugust2027Controller } from "../../controllers/admin-backfill-august-2027-controller";
 
 const RouterUser = Router();
 
@@ -237,5 +238,9 @@ RouterUser.post('/admin/run-pronto-pago',
   body('password').notEmpty().withMessage('Contraseña requerida'),
   validateRoutes,
   AdminRunProntoPagoController.run
+);
+RouterUser.post('/admin/backfill-august-2027-remaining',
+  authsession,
+  AdminBackfillAugust2027Controller.backfillAugust2027Remaining
 );
 export default RouterUser;
