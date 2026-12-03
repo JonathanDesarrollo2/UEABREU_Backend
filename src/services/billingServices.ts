@@ -19,7 +19,8 @@ export class BillingService {
     balance: number,
     usdHalf: number,
     bcvRate: number,
-    t: SequelizeTransaction
+    t: SequelizeTransaction,
+    force: boolean = false
   ): Promise<boolean> {
     if (!student.hasPaidInscription) return false;
     const alreadyComplete = await Transaction.findOne({
@@ -44,7 +45,7 @@ export class BillingService {
       },
       transaction: t,
     });
-    if (!paidHalf) return false;
+    if (!paidHalf && !force) return false;
     if (!Number.isFinite(usdHalf) || usdHalf <= 0) {
       throw new Error("Monto del anticipo de Agosto 2027 inválido");
     }
@@ -69,14 +70,15 @@ export class BillingService {
     studentId: string,
     usdHalf: number,
     bcvRate: number,
-    t: SequelizeTransaction
+    t: SequelizeTransaction,
+    force: boolean = false
   ): Promise<boolean> {
     const student = await Student.findByPk(studentId, { transaction: t, lock: t.LOCK.UPDATE });
     if (!student) throw new Error("Estudiante no encontrado");
     if (!student.representativeId) throw new Error("Estudiante sin representante");
     const balance = student.balance || 0;
     const applied = await this.chargeAugust2027Remaining(
-      student, student.representativeId, balance, usdHalf, bcvRate, t
+      student, student.representativeId, balance, usdHalf, bcvRate, t, force
     );
     if (applied) await student.update({ balance: balance - usdHalf }, { transaction: t });
     return applied;

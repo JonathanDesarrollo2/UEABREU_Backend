@@ -15,7 +15,7 @@ import { getCurrentDate } from '../utility/dateHelper';
 export class AdminBackfillAugust2027Controller {
   static backfillAugust2027Remaining = async (req: Request, res: Response) => {
     const adminId = req.tokenData?.id;
-    const { mode, password, studentIds } = req.body || {};
+    const { mode, password, studentIds, forceAnomalies } = req.body || {};
     if (!adminId) {
       return res.status(401).json({ result: false, content: [], error: ['No autenticado'] });
     }
@@ -27,6 +27,9 @@ export class AdminBackfillAugust2027Controller {
     }
     if (studentIds !== undefined && (!Array.isArray(studentIds) || studentIds.some((id: unknown) => typeof id !== 'string'))) {
       return res.status(400).json({ result: false, content: [], error: ['studentIds debe ser un array de strings'] });
+    }
+    if (forceAnomalies !== undefined && typeof forceAnomalies !== 'boolean') {
+      return res.status(400).json({ result: false, content: [], error: ['forceAnomalies debe ser booleano'] });
     }
 
     try {
@@ -88,7 +91,7 @@ export class AdminBackfillAugust2027Controller {
       for (const student of candidates) {
         const found = byStudent.get(student.id || '') || new Set<string>();
         if (descriptions.slice(1).some((description) => found.has(description))) continue;
-        if (found.has(descriptions[0])) affected.push(student);
+        if (found.has(descriptions[0]) || forceAnomalies) affected.push(student);
         else anomalies.push({ studentId: student.id, fullName: student.fullName, reason: 'Sin pago de Agosto 2027 registrado' });
       }
       const totalCandidates = candidates.length;
@@ -106,7 +109,9 @@ export class AdminBackfillAugust2027Controller {
               section: student.section,
               balanceUSD: student.balance || 0,
               amountToChargeUSD: amountUSD,
-              reason: 'Anticipo 50% Agosto 2027 pendiente',
+              reason: byStudent.get(student.id || '')?.has(descriptions[0])
+                ? 'Anticipo 50% Agosto 2027 pendiente'
+                : 'Sin pago de Agosto 2027 registrado; cobro forzado',
               representativeName: student.representative?.fullName || '—',
             })),
             anomalies,
@@ -124,7 +129,7 @@ export class AdminBackfillAugust2027Controller {
         try {
           if (!student.id) throw new Error('Estudiante sin identificador');
           tx = await sequelize.transaction();
-          const applied = await BillingService.applyAugust2027Remaining(student.id, amountUSD, bcvRate, tx);
+          const applied = await BillingService.applyAugust2027Remaining(student.id, amountUSD, bcvRate, tx, !!forceAnomalies);
           await tx.commit();
           if (applied) appliedCount++;
           results.push({ studentId: student.id, fullName: student.fullName, applied });
@@ -141,7 +146,7 @@ export class AdminBackfillAugust2027Controller {
         userId: admin.id,
         action: 'BACKFILL_AUGUST_2027_REMAINING',
         details: {
-          month: 'Agosto 2027', totalCandidates, totalAffected, appliedCount, errorCount,
+          month: 'Agosto 2027', forceAnomalies: !!forceAnomalies, totalCandidates, totalAffected, appliedCount, errorCount,
           results, anomalies,
           executedBy: { id: admin.id, userlogin: admin.userlogin, username: admin.username, nivel: admin.nivel },
           timestamp: new Date().toISOString(),
