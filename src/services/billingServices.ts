@@ -22,7 +22,7 @@ export class BillingService {
     t: SequelizeTransaction,
     force: boolean = false
   ): Promise<boolean> {
-    if (!student.hasPaidInscription) return false;
+    if (!student.hasPaidInscription && !force) return false;
     const alreadyComplete = await Transaction.findOne({
       where: {
         studentId: student.id,
