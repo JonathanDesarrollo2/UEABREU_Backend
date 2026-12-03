@@ -56,7 +56,7 @@ export class AdminBackfillAugust2027Controller {
 
       const candidates = await Student.findAll({
         where: {
-          hasPaidInscription: true,
+          status: { [Op.in]: ['regular', 'repitiente', 'condicionado'] },
           ...(studentIds && studentIds.length > 0 ? { id: { [Op.in]: studentIds } } : {}),
         },
         attributes: ['id', 'fullName', 'identityCard', 'currentGrade', 'section', 'status', 'balance', 'representativeId'],
