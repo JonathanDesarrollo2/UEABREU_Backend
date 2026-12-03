@@ -5,13 +5,82 @@ import Transaction, {
   PaymentMethod,
 } from "../database/models/transaction";
 import sequelize from "../database/config";
-import { Op } from "sequelize";
+import { Op, Transaction as SequelizeTransaction } from "sequelize";
 import { BankAPI } from "../bank/bank-api";
 import SchoolFee from "../database/models/ScoolFee";
 import { getCurrentDate } from "../utility/dateHelper";
 import ExchangeRate from "../database/models/exchangeRate";
 
 export class BillingService {
+
+  private static async chargeAugust2027Remaining(
+    student: Student,
+    representativeId: string,
+    balance: number,
+    usdHalf: number,
+    bcvRate: number,
+    t: SequelizeTransaction
+  ): Promise<boolean> {
+    if (!student.hasPaidInscription) return false;
+    const alreadyComplete = await Transaction.findOne({
+      where: {
+        studentId: student.id,
+        type: TransactionType.FEE,
+        description: { [Op.in]: [
+          "Mensualidad Agosto 2027 (pago completo)",
+          "Mensualidad Agosto 2027 (50% restante)",
+          "Segundo 50% mensualidad Agosto 2027",
+        ] },
+      },
+      transaction: t,
+    });
+    if (alreadyComplete) return false;
+
+    const paidHalf = await Transaction.findOne({
+      where: {
+        studentId: student.id,
+        type: TransactionType.FEE,
+        description: "Anticipo 50% mensualidad Agosto 2027",
+      },
+      transaction: t,
+    });
+    if (!paidHalf) return false;
+    if (!Number.isFinite(usdHalf) || usdHalf <= 0) {
+      throw new Error("Monto del anticipo de Agosto 2027 inválido");
+    }
+
+    await Transaction.create({
+      studentId: student.id,
+      representativeId,
+      type: TransactionType.FEE,
+      amount: Math.round(usdHalf * bcvRate * 100) / 100,
+      amountUSD: usdHalf,
+      bcvRate,
+      description: "Mensualidad Agosto 2027 (50% restante)",
+      paymentMethod: PaymentMethod.CASH,
+      status: TransactionStatus.COMPLETED,
+      balanceBefore: balance,
+      balanceAfter: balance - usdHalf,
+    }, { transaction: t });
+    return true;
+  }
+
+  public static async applyAugust2027Remaining(
+    studentId: string,
+    usdHalf: number,
+    bcvRate: number,
+    t: SequelizeTransaction
+  ): Promise<boolean> {
+    const student = await Student.findByPk(studentId, { transaction: t, lock: t.LOCK.UPDATE });
+    if (!student) throw new Error("Estudiante no encontrado");
+    if (!student.representativeId) throw new Error("Estudiante sin representante");
+    const balance = student.balance || 0;
+    const applied = await this.chargeAugust2027Remaining(
+      student, student.representativeId, balance, usdHalf, bcvRate, t
+    );
+    if (applied) await student.update({ balance: balance - usdHalf }, { transaction: t });
+    return applied;
+  }
 
   public static async getCurrentBCVRate(): Promise<number> {
     const today = await this.getCaracasDate();
@@ -161,7 +230,7 @@ export class BillingService {
   ) {
     const t = externalTransaction || await sequelize.transaction();
     try {
-      const student = await Student.findByPk(studentId, { transaction: t });
+      const student = await Student.findByPk(studentId, { transaction: t, lock: t.LOCK.UPDATE });
       if (!student) {
         if (!externalTransaction) await t.rollback();
         throw new Error('Estudiante no encontrado');
@@ -322,6 +391,13 @@ export class BillingService {
           }
 
           await student.update({ hasPaidInscription: true }, { transaction: t });
+        }
+
+        if (student.hasPaidInscription && isDecOrLater) {
+          const usdHalf = Number(fees.august2027HalfPaymentUSD);
+          if (await this.chargeAugust2027Remaining(student, representativeId, currentBalanceUSD, usdHalf, bcvRate, t)) {
+            currentBalanceUSD -= usdHalf;
+          }
         }
 
         // ── 2. MENSUALIDADES ──────────────────────────────────────
@@ -852,43 +928,17 @@ export class BillingService {
           }
         }
 
-        // 2. Diciembre 2026: cobrar el segundo 50% de agosto 2027
-        if (year === 2026 && month === 11) {
-          const descFull = "Mensualidad Agosto 2027 (pago completo)";
-          const descSecond = "Segundo 50% mensualidad Agosto 2027";
-          const descFirst = "Anticipo 50% mensualidad Agosto 2027";
-
-          const existingFull = await Transaction.findOne({
-            where: { studentId: student.id, description: descFull }
-          });
-          const existingSecond = await Transaction.findOne({
-            where: { studentId: student.id, description: descSecond }
-          });
-
-          if (!existingFull && !existingSecond) {
-            const existingFirst = await Transaction.findOne({
-              where: { studentId: student.id, description: descFirst }
-            });
-
-            if (existingFirst) {
-              const usdHalf = fees.august2027HalfPaymentUSD!;
-              const bsHalf = Math.round(usdHalf * bcvRate * 100) / 100;
-              await Transaction.create({
-                studentId: student.id,
-                representativeId: student.representativeId!,
-                type: TransactionType.FEE,
-                amount: bsHalf,
-                amountUSD: usdHalf,
-                bcvRate,
-                description: descSecond,
-                paymentMethod: PaymentMethod.CASH,
-                status: TransactionStatus.COMPLETED,
-                balanceBefore: currentBalanceUSD,
-                balanceAfter: currentBalanceUSD - usdHalf,
-              });
-              currentBalanceUSD -= usdHalf;
-              await student.update({ balance: currentBalanceUSD });
-            }
+        // 2. Completar agosto desde diciembre 2026.
+        if (fees.schoolYear === '2026-2027' && ((year === 2026 && month >= 11) || year > 2026)) {
+          const t = await sequelize.transaction();
+          try {
+            if (!student.id) throw new Error("Estudiante sin identificador");
+            await this.applyAugust2027Remaining(student.id, Number(fees.august2027HalfPaymentUSD), bcvRate, t);
+            await t.commit();
+          } catch (error: any) {
+            await t.rollback();
+            // 🔥 BLINDAJE: No lanzar el error para que el bucle continúe con los demás estudiantes
+            console.error(`⚠️ Error aplicando 50% agosto a estudiante ${student.id}:`, error.message);
           }
         }
       }
