@@ -1271,6 +1271,7 @@ export class BalanceController {
         studentGrade,      // nuevo
         studentSection,    // nuevo
         paymentMethod,  // ⬅️ NUEVO
+        reference,
       } = req.query;
 
       const offset = (Number(page) - 1) * Number(limit);
@@ -1280,6 +1281,9 @@ export class BalanceController {
       if (studentId) where.studentId = studentId;
       if (type) where.type = type;
       if (paymentMethod) where.paymentMethod = paymentMethod;  // ⬅️ NUEVO
+      if (reference && typeof reference === 'string' && reference.trim() !== '') {
+        where.reference = { [Op.iLike]: `%${reference.trim()}%` };
+      }
       if (status) where.status = status;
 
       if (startDate || endDate) {

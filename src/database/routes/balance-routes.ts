@@ -220,7 +220,7 @@ router.post('/transaction/:transactionId/delete',
 // ========== RANKING DE ESTUDIANTES ==========
 router.get('/students-ranking',
   authsession,
-  query('type').optional().isIn(['debtors', 'creditors', 'all']),
+  query('type').optional().isIn(['debtors', 'creditors', 'up_to_date', 'all']),
   query('search').optional().isString(),
   query('representativeId').optional().isUUID(),
   query('grade').optional().isString(),
