@@ -31,6 +31,13 @@ export class SettingsController {
   // Activar o desactivar inscripciones
   static toggleRegistrations = async (req: Request, res: Response) => {
     try {
+      if (Number(req.tokenData?.nivel) === 7) {
+        return res.status(403).json({
+          result: false,
+          content: [],
+          error: ['Los usuarios SOCIO no pueden modificar configuraciones administrativas']
+        });
+      }
       const { enable } = req.body; // boolean
       if (typeof enable !== 'boolean') {
         return res.status(400).json({ result: false, content: [], error: ["Se requiere el campo 'enable' (boolean)"] });

@@ -59,7 +59,7 @@ RouterUser.get('/listpag',
     query('nivelFilter')
         .optional()
         .isString().withMessage('El filtro de nivel debe ser un texto')
-        .isIn(['all', '1', '2', '3', '4', '5', '6']).withMessage('El filtro de nivel debe ser: all, 1, 2, 3, 4, 5 o 6'),
+        .isIn(['all', '1', '2', '3', '4', '5', '6', '7']).withMessage('El filtro de nivel debe ser: all, 1, 2, 3, 4, 5, 6 o 7'),
     validateRoutes,
     User.getPaginatedlogin
 );

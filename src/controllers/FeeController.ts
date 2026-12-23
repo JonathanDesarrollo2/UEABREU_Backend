@@ -38,6 +38,13 @@ export class FeeController {
   // En FeeController.updateFees
 static updateFees = async (req: Request, res: Response) => {
   try {
+    if (Number(req.tokenData?.nivel) === 7) {
+      return res.status(403).json({
+        result: false,
+        content: [],
+        error: ['Los usuarios SOCIO no pueden modificar tarifas']
+      });
+    }
     const { schoolYear } = req.params;
     const {
       inscriptionFeeUSD,
