@@ -61,7 +61,7 @@ static adduser = async (req: Request, res: Response) => {
 
         // ── VALIDACIÓN DE PERMISOS POR NIVEL ─────────────────────
         // Nivel 2 (Admin): puede crear cualquier nivel
-        // Nivel 3 (Financiero) y Nivel 5 (Administrativo 2): solo pueden crear nivel 1 (Representante)
+        // Nivel 3 (Funcional) y Nivel 5 (Administrativo 2): solo pueden crear nivel 1 (Representante)
         // Nivel 4 (Secretario): no puede crear usuarios
         const requesterNivel = Number(req.tokenData?.nivel);
         const targetNivel = Number(userFields.nivel) || 1;
