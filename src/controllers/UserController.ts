@@ -66,6 +66,15 @@ static adduser = async (req: Request, res: Response) => {
         const requesterNivel = Number(req.tokenData?.nivel);
         const targetNivel = Number(userFields.nivel) || 1;
 
+        if (requesterNivel === 7) {
+            await transaction.rollback();
+            return res.status(403).json({
+                result: false,
+                content: [],
+                error: ['Los usuarios SOCIO no pueden crear usuarios']
+            });
+        }
+
         if (requesterNivel === 4) {
             await transaction.rollback();
             return res.status(403).json({
@@ -100,7 +109,8 @@ static adduser = async (req: Request, res: Response) => {
             || Number(userFields.nivel) === 3
             || Number(userFields.nivel) === 4
             || Number(userFields.nivel) === 5
-            || Number(userFields.nivel) === 6;
+            || Number(userFields.nivel) === 6
+            || Number(userFields.nivel) === 7;
 
         if (requiresContactData && (!phone || !identityCard)) {
             await transaction.rollback();
@@ -184,7 +194,7 @@ static adduser = async (req: Request, res: Response) => {
             nivel: userFields.nivel || 1,
             userstatus: userFields.userstatus !== undefined ? userFields.userstatus : true,
             // Se persiste para Admin (2), Funcional (3), Secretario (4), Administrativo 2 (5) y Coordinador (6)
-            ...(Number(userFields.nivel) === 2 || Number(userFields.nivel) === 3 || Number(userFields.nivel) === 4 || Number(userFields.nivel) === 5 || Number(userFields.nivel) === 6
+            ...(Number(userFields.nivel) === 2 || Number(userFields.nivel) === 3 || Number(userFields.nivel) === 4 || Number(userFields.nivel) === 5 || Number(userFields.nivel) === 6 || Number(userFields.nivel) === 7
                 ? { phone, identityCard }
                 : {})
         }, { transaction });
@@ -375,6 +385,14 @@ static adduser = async (req: Request, res: Response) => {
         const transaction = await sequelize.transaction();
 
         try {
+            if (Number(req.tokenData?.nivel) === 7) {
+                await transaction.rollback();
+                return res.status(403).json({
+                    result: false,
+                    content: [],
+                    error: ['Los usuarios SOCIO no pueden eliminar usuarios']
+                });
+            }
             const loginData: typeuserlogin_full = req.body;
             const ResultadoDB = await UserLogin.findOne({
                 where: { id: loginData.id },
@@ -453,6 +471,14 @@ static adduser = async (req: Request, res: Response) => {
     const transaction = await sequelize.transaction();
 
     try {
+    if (Number(req.tokenData?.nivel) === 7) {
+      await transaction.rollback();
+      return res.status(403).json({
+        result: false,
+        content: [],
+        error: ['Los usuarios SOCIO no pueden modificar usuarios']
+      });
+    }
       const loginData: typeuserlogin_full = req.body;
       const { representativeData, studentsData, phone, identityCard, userrepass, ...userUpdateData } = loginData;
 
@@ -469,7 +495,7 @@ static adduser = async (req: Request, res: Response) => {
       }
 
       const targetNivel = Number(userUpdateData.nivel ?? ResultadoDB.nivel);
-      if ((targetNivel === 2 || targetNivel === 6) && (!phone || !identityCard) && (!ResultadoDB.phone || !ResultadoDB.identityCard)) {
+      if ([2, 3, 4, 5, 6, 7].includes(targetNivel) && (!phone || !identityCard) && (!ResultadoDB.phone || !ResultadoDB.identityCard)) {
         await transaction.rollback();
         return res.status(400).json({ result: false, content: [], error: ['Teléfono y cédula son obligatorios para administradores'] });
       }
@@ -508,7 +534,7 @@ static adduser = async (req: Request, res: Response) => {
 
       // Actualizar datos del usuario
       const cleanUserUpdateData = Object.fromEntries(
-        Object.entries({ ...userUpdateData, ...((Number(userUpdateData.nivel ?? ResultadoDB.nivel) === 2 || Number(userUpdateData.nivel ?? ResultadoDB.nivel) === 6) ? { phone, identityCard } : {}) })
+        Object.entries({ ...userUpdateData, ...([2, 3, 4, 5, 6, 7].includes(Number(userUpdateData.nivel ?? ResultadoDB.nivel)) ? { phone, identityCard } : {}) })
           .filter(([, value]) => value !== undefined)
       );
       await ResultadoDB.update(cleanUserUpdateData, { transaction });
@@ -1407,6 +1433,14 @@ static impersonate = async (req: Request, res: Response) => {
       result: true,
       content: {
         token: jwtUser,
+        redirectTo: targetUser.nivel === 1 ? '/representante'
+          : targetUser.nivel === 2 ? '/admin'
+          : targetUser.nivel === 3 ? '/funcional'
+          : targetUser.nivel === 4 ? '/secretario'
+          : targetUser.nivel === 5 ? '/admin2'
+          : targetUser.nivel === 6 ? '/coordinador'
+          : targetUser.nivel === 7 ? '/socio'
+          : '/app',
         user: {
           id: targetUser.id,
           userlogin: targetUser.userlogin,
