@@ -627,6 +627,13 @@ export class BalanceController {
   };
 
   static manualDeposit = async (req: Request, res: Response) => {
+  if (Number(req.tokenData?.nivel) === 7) {
+    return res.status(403).json({
+      result: false,
+      content: [],
+      error: ['Los usuarios SOCIO no pueden realizar depósitos']
+    });
+  }
   const transaction = await sequelize.transaction();
   try {
     const { id } = req.params;
@@ -838,6 +845,13 @@ export class BalanceController {
 };
 
     static manualWithdrawal = async (req: Request, res: Response) => {
+    if (Number(req.tokenData?.nivel) === 7) {
+      return res.status(403).json({
+        result: false,
+        content: [],
+        error: ['Los usuarios SOCIO no pueden realizar retiros']
+      });
+    }
     const transaction = await sequelize.transaction();
     try {
       const { id } = req.params;
@@ -948,6 +962,13 @@ export class BalanceController {
   // ================== NUEVO MÉTODO: Mover pago entre estudiantes ==================
     // ================== MÉTODO: Mover pago entre estudiantes (parcial o total) ==================
   static movePaymentBetweenStudents = async (req: Request, res: Response) => {
+    if (Number(req.tokenData?.nivel) === 7) {
+      return res.status(403).json({
+        result: false,
+        content: [],
+        error: ['Los usuarios SOCIO no pueden mover pagos']
+      });
+    }
     const transaction = await sequelize.transaction();
     try {
       const { transactionId, targetStudentId, amountToMove } = req.body;
