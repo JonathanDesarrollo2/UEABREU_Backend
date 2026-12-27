@@ -561,6 +561,7 @@ export class BalanceController {
 
         return {
           id: t.id,
+          studentId: t.studentId, // ⬅️ AGREGAR ESTA LÍNEA
           type: t.type,
           amount: t.amount,
           amountUSD: t.amountUSD,
@@ -1710,6 +1711,7 @@ export class BalanceController {
         const creatorAny = (t as any).creator;
         return {
           id: t.id,
+          studentId: t.studentId, // ⬅️ AGREGAR ESTA LÍNEA
           type: t.type,
           amount: t.amount,
           amountUSD: t.amountUSD,
