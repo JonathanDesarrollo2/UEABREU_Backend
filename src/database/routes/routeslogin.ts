@@ -8,6 +8,7 @@ import { AdminPasswordController } from "../../controllers/AdminPasswordControll
 import { AccountController } from "../../controllers/AccountController";
 import { AdminRunProntoPagoController } from "../../controllers/admin-run-pronto-pago-controller";
 import { AdminBackfillAugust2027Controller } from "../../controllers/admin-backfill-august-2027-controller";
+import { AdminFeeItemsMigrationController } from "../../controllers/admin-fee-items-migration-controller";
 
 const RouterUser = Router();
 
@@ -242,5 +243,9 @@ RouterUser.post('/admin/run-pronto-pago',
 RouterUser.post('/admin/backfill-august-2027-remaining',
   authsession,
   AdminBackfillAugust2027Controller.backfillAugust2027Remaining
+);
+RouterUser.post('/admin/migrate-fee-items',
+  authsession,
+  AdminFeeItemsMigrationController.migrateLegacyItems
 );
 export default RouterUser;

@@ -9,6 +9,9 @@ import { getErrorLocation } from "../utility/callerinfo";
 import sequelize from "../database/config";
 import { Op, fn, col } from "sequelize";
 import { BillingService } from "../services/billingServices";
+import FeeItem from "../database/models/feeItem";
+import PaymentAllocation from "../database/models/paymentAllocation";
+import AuditLog from "../database/models/auditLog";
 
 export class BalanceController {
 
@@ -33,6 +36,155 @@ export class BalanceController {
       updatedIds.push(student.id!);
     }
     return updatedIds;
+  }
+
+  private static roundUSD(value: number): number {
+    return Math.round((Number(value) || 0) * 100) / 100;
+  }
+
+  private static itemStatus(amount: number, paid: number): string {
+    const remaining = this.roundUSD(amount - paid);
+    if (remaining < -0.01) return 'credit';
+    if (remaining <= 0.01) return 'paid';
+    if (paid > 0) return 'partial';
+    return 'pending';
+  }
+
+  private static async getOrCreateMonthlyItem(
+    student: Student,
+    representativeId: string,
+    transaction: any
+  ): Promise<FeeItem> {
+    const today = new Date();
+    const year = today.getFullYear();
+    const month = today.getMonth();
+    const periodKey = year === 2026 && month === 11 ? 'LEGACY_MENSUALIDAD'
+      : `${year}-${String(month + 1).padStart(2, '0')}`;
+    let item = await FeeItem.findOne({
+      where: {
+        studentId: student.id,
+        periodKey,
+        category: 'MENSUALIDAD',
+        status: { [Op.ne]: 'cancelled' },
+      },
+      transaction,
+    });
+    if (!item) {
+      item = await FeeItem.create({
+        studentId: student.id,
+        representativeId,
+        periodKey,
+        category: 'MENSUALIDAD',
+        description: periodKey === 'LEGACY_MENSUALIDAD' ? 'Mensualidad' : `Mensualidad ${['Enero','Febrero','Marzo','Abril','Mayo','Junio','Julio','Agosto','Septiembre','Octubre','Noviembre','Diciembre'][month]} ${year}`,
+        amountUSD: 0,
+        paidUSD: 0,
+        affectsProntoPago: true,
+        status: 'pending',
+        metadata: { fallback: true },
+      }, { transaction });
+    }
+    return item;
+  }
+
+  private static async applyItemAllocations(
+    representativeId: string,
+    allocations: Array<{ feeItemId: string; amountUSD: number }>,
+    totalAmountUSD: number,
+    depositTransactionId: string | null,
+    createdBy: string | null,
+    transaction: any
+  ): Promise<string[]> {
+    if (!Array.isArray(allocations) || allocations.length === 0) return [];
+    const allocated = allocations.reduce((sum, item) => sum + this.roundUSD(item.amountUSD), 0);
+    if (allocated > this.roundUSD(totalAmountUSD) + 0.01) {
+      throw new Error(`La suma de asignaciones (${allocated} USD) excede el depósito (${totalAmountUSD} USD)`);
+    }
+
+    const affectedIds = new Set<string>();
+    for (const allocation of allocations) {
+      const amount = this.roundUSD(allocation.amountUSD);
+      if (amount <= 0) throw new Error('Monto inválido en asignación de ítem');
+      const item = await FeeItem.findByPk(allocation.feeItemId, { transaction });
+      if (!item) throw new Error(`Ítem ${allocation.feeItemId} no encontrado`);
+      const student = await Student.findOne({
+        where: { id: item.studentId, representativeId },
+        transaction,
+      });
+      if (!student) throw new Error(`Ítem ${allocation.feeItemId} no pertenece al representante`);
+
+      let remainingAllocation = amount;
+      const currentPaid = this.roundUSD(Number(item.paidUSD));
+      const itemAmount = this.roundUSD(Number(item.amountUSD));
+      const currentRemaining = this.roundUSD(itemAmount - currentPaid);
+      let paid = currentPaid;
+      if (currentRemaining > 0.01 && remainingAllocation > currentRemaining) {
+        paid = this.roundUSD(paid + currentRemaining);
+        remainingAllocation = this.roundUSD(remainingAllocation - currentRemaining);
+      } else {
+        if (currentRemaining > 0.01) {
+          paid = this.roundUSD(paid + remainingAllocation);
+        }
+        if (currentRemaining <= 0.01) {
+          remainingAllocation = amount;
+        } else {
+          remainingAllocation = 0;
+        }
+      }
+      await item.update({
+        paidUSD: paid,
+        status: this.itemStatus(this.roundUSD(Number(item.amountUSD)), paid),
+      }, { transaction });
+      await PaymentAllocation.create({
+        depositTransactionId,
+        feeItemId: item.id,
+        studentId: student.id,
+        amountUSD: amount - remainingAllocation,
+        createdBy,
+        metadata: { itemAllocation: true },
+      }, { transaction });
+      affectedIds.add(student.id!);
+
+      if (remainingAllocation > 0.01) {
+        const monthly = await this.getOrCreateMonthlyItem(student, representativeId, transaction);
+        const monthlyPaid = this.roundUSD(Number(monthly.paidUSD) + remainingAllocation);
+        await monthly.update({
+          paidUSD: monthlyPaid,
+          status: this.itemStatus(this.roundUSD(Number(monthly.amountUSD)), monthlyPaid),
+        }, { transaction });
+        await PaymentAllocation.create({
+          depositTransactionId,
+          feeItemId: monthly.id,
+          studentId: student.id,
+          amountUSD: remainingAllocation,
+          createdBy,
+          metadata: { excessToMonthly: true },
+        }, { transaction });
+      }
+    }
+
+    const excess = this.roundUSD(totalAmountUSD - allocated);
+    if (excess > 0.01) {
+      for (const studentId of affectedIds) {
+        const student = await Student.findByPk(studentId, { transaction });
+        if (!student) continue;
+        const monthly = await this.getOrCreateMonthlyItem(student, representativeId, transaction);
+        const monthlyPaid = this.roundUSD(Number(monthly.paidUSD) + excess);
+        await monthly.update({
+          paidUSD: monthlyPaid,
+          status: this.itemStatus(this.roundUSD(Number(monthly.amountUSD)), monthlyPaid),
+        }, { transaction });
+        await PaymentAllocation.create({
+          depositTransactionId,
+          feeItemId: monthly.id,
+          studentId,
+          amountUSD: excess,
+          createdBy,
+          metadata: { unassignedExcess: true },
+        }, { transaction });
+      }
+    }
+
+    return Array.from(affectedIds);
   }
 
   static listRepresentatives = async (req: Request, res: Response) => {
@@ -649,6 +801,7 @@ export class BalanceController {
       payerId,
       payerPhone,
       distribution, // NUEVO: Array<{ studentId, amountUSD }>
+      itemAllocations,
     } = req.body;
 
     if (!amount || amount <= 0) {
@@ -679,6 +832,23 @@ export class BalanceController {
     }
 
     const validCreatedBy = req.tokenData?.id || null;
+
+    if (itemAllocations !== undefined) {
+      if (!Array.isArray(itemAllocations)) {
+        await transaction.rollback();
+        return res.status(400).json({ result: false, content: [], error: ['itemAllocations debe ser un array'] });
+      }
+      const allocatedUSD = itemAllocations.reduce((sum: number, item: any) =>
+        sum + Math.round((Number(item.amountUSD) || 0) * 100) / 100, 0);
+      if (allocatedUSD > amountUSD + 0.01) {
+        await transaction.rollback();
+        return res.status(400).json({
+          result: false,
+          content: [],
+          error: [`La suma de asignaciones (${allocatedUSD} USD) excede el depósito (${amountUSD} USD)`],
+        });
+      }
+    }
 
     let targetStudentId: string | null = null;
     let updatedStudentIds: string[] = [];
@@ -821,6 +991,39 @@ export class BalanceController {
           : null,
       },
     }, { transaction });
+
+    if (Array.isArray(itemAllocations) && itemAllocations.length > 0) {
+      await BalanceController.applyItemAllocations(
+        id,
+        itemAllocations,
+        amountUSD,
+        newTransaction.id!,
+        validCreatedBy,
+        transaction
+      );
+    } else {
+      // Retrocompatible default: aplicar al ítem Mensualidad
+      if (updatedStudentIds.length > 0) {
+        for (const sid of updatedStudentIds) {
+          const student = await Student.findByPk(sid, { transaction });
+          if (!student) continue;
+          const monthly = await BalanceController.getOrCreateMonthlyItem(student, id, transaction);
+          const monthlyPaid = BalanceController.roundUSD(Number(monthly.paidUSD) + amountUSD / updatedStudentIds.length);
+          await monthly.update({
+            paidUSD: monthlyPaid,
+            status: BalanceController.itemStatus(BalanceController.roundUSD(Number(monthly.amountUSD)), monthlyPaid),
+          }, { transaction });
+          await PaymentAllocation.create({
+            depositTransactionId: newTransaction.id,
+            feeItemId: monthly.id,
+            studentId: student.id,
+            amountUSD: BalanceController.roundUSD(amountUSD / updatedStudentIds.length),
+            createdBy: validCreatedBy,
+            metadata: { compatibilityDefault: true },
+          }, { transaction });
+        }
+      }
+    }
 
     await transaction.commit();
 
@@ -1450,6 +1653,236 @@ export class BalanceController {
   // ESTADO DE CUENTA POR REPRESENTANTE
   // GET /private/balance/representative/:id/account-statement
   // ==================================================================
+  static getStudentPendingItems = async (req: Request, res: Response) => {
+    try {
+      const { studentId } = req.params;
+      const items = await FeeItem.findAll({
+        where: { studentId, status: { [Op.ne]: 'cancelled' } },
+        order: [
+          [sequelize.literal("CASE WHEN category = 'MENSUALIDAD' THEN 0 ELSE 1 END"), 'ASC'],
+          ['amountUSD', 'DESC'],
+        ],
+      });
+      if (items.length === 0) {
+        return res.status(200).json({
+          result: true,
+          content: { requiresMigration: true, items: [] },
+          error: [],
+        });
+      }
+      const formatted = items.map((item: any) => ({
+        id: item.id,
+        periodKey: item.periodKey,
+        category: item.category,
+        description: item.description,
+        amountUSD: BalanceController.roundUSD(Number(item.amountUSD)),
+        paidUSD: BalanceController.roundUSD(Number(item.paidUSD)),
+        remainingUSD: BalanceController.roundUSD(Number(item.amountUSD) - Number(item.paidUSD)),
+        affectsProntoPago: item.affectsProntoPago,
+        status: item.status,
+      }));
+      return res.status(200).json({
+        result: true,
+        content: { requiresMigration: false, items: formatted },
+        error: [],
+      });
+    } catch (error: any) {
+      ErrorLog.createErrorLog(error, 'Server', getErrorLocation('getStudentPendingItems'));
+      return res.status(500).json({ result: false, content: [], error: [error.message] });
+    }
+  };
+
+  static getRepresentativePendingItems = async (req: Request, res: Response) => {
+    try {
+      const { id } = req.params;
+      const students = await Student.findAll({
+        where: { representativeId: id },
+        attributes: ['id', 'fullName'],
+      });
+      const studentsResult: any[] = [];
+      for (const student of students) {
+        const items = await FeeItem.findAll({
+          where: { studentId: student.id, status: { [Op.ne]: 'cancelled' } },
+          order: [
+            [sequelize.literal("CASE WHEN category = 'MENSUALIDAD' THEN 0 ELSE 1 END"), 'ASC'],
+            ['amountUSD', 'DESC'],
+          ],
+        });
+        studentsResult.push({
+          studentId: student.id,
+          fullName: student.fullName,
+          requiresMigration: items.length === 0,
+          items: items.map((item: any) => ({
+            id: item.id,
+            periodKey: item.periodKey,
+            category: item.category,
+            description: item.description,
+            amountUSD: BalanceController.roundUSD(Number(item.amountUSD)),
+            paidUSD: BalanceController.roundUSD(Number(item.paidUSD)),
+            remainingUSD: BalanceController.roundUSD(Number(item.amountUSD) - Number(item.paidUSD)),
+            affectsProntoPago: item.affectsProntoPago,
+            status: item.status,
+          })),
+        });
+      }
+      return res.status(200).json({
+        result: true,
+        content: { representativeId: id, students: studentsResult },
+        error: [],
+      });
+    } catch (error: any) {
+      ErrorLog.createErrorLog(error, 'Server', getErrorLocation('getRepresentativePendingItems'));
+      return res.status(500).json({ result: false, content: [], error: [error.message] });
+    }
+  };
+
+  static reallocatePaymentToItem = async (req: Request, res: Response) => {
+    const transaction = await sequelize.transaction();
+    try {
+      const { studentId, sourceItemId, targetFeeItemId, amountUSD, depositTransactionId, description } = req.body;
+      const amount = BalanceController.roundUSD(Number(amountUSD));
+      if (!studentId || !targetFeeItemId || amount <= 0) {
+        await transaction.rollback();
+        return res.status(400).json({ result: false, content: [], error: ['studentId, targetFeeItemId y amountUSD válidos son requeridos'] });
+      }
+
+      const target = await FeeItem.findByPk(targetFeeItemId, { transaction });
+      if (!target || target.studentId !== studentId) {
+        await transaction.rollback();
+        return res.status(400).json({ result: false, content: [], error: ['El ítem destino no existe o no pertenece al estudiante'] });
+      }
+
+      let source: FeeItem | null = null;
+      if (sourceItemId) {
+        source = await FeeItem.findByPk(sourceItemId, { transaction });
+      } else {
+        source = await FeeItem.findOne({
+          where: { studentId, category: 'MENSUALIDAD', status: { [Op.ne]: 'cancelled' } },
+          order: [['affectsProntoPago', 'DESC'], ['createdAt', 'DESC']],
+          transaction,
+        });
+      }
+      if (!source || source.studentId !== studentId) {
+        await transaction.rollback();
+        return res.status(400).json({ result: false, content: [], error: ['El ítem origen no existe o no pertenece al estudiante'] });
+      }
+      if (source.id === target.id) {
+        await transaction.rollback();
+        return res.status(400).json({ result: false, content: [], error: ['El origen y destino deben ser diferentes'] });
+      }
+
+      const sourcePaid = BalanceController.roundUSD(Number(source.paidUSD));
+      const sourceAmount = BalanceController.roundUSD(Number(source.amountUSD));
+      const sourceAvailable = source.category === 'MENSUALIDAD'
+        ? Math.max(0, BalanceController.roundUSD(sourcePaid - sourceAmount))
+        : sourcePaid;
+      if (amount > sourceAvailable + 0.01) {
+        await transaction.rollback();
+        return res.status(400).json({
+          result: false,
+          content: [],
+          error: [`El monto excede el disponible en el origen (${sourceAvailable} USD)`],
+        });
+      }
+
+      await source.update({
+        paidUSD: BalanceController.roundUSD(Number(source.paidUSD) - amount),
+        status: BalanceController.itemStatus(BalanceController.roundUSD(Number(source.amountUSD)), BalanceController.roundUSD(Number(source.paidUSD) - amount)),
+      }, { transaction });
+
+      let targetPaid = BalanceController.roundUSD(Number(target.paidUSD) + amount);
+      let targetExcess = 0;
+      const targetRemaining = BalanceController.roundUSD(Number(target.amountUSD) - targetPaid);
+      if (targetRemaining < -0.01) {
+        targetExcess = BalanceController.roundUSD(-targetRemaining);
+        targetPaid = targetPaid - targetExcess;
+      }
+      await target.update({
+        paidUSD: targetPaid,
+        status: BalanceController.itemStatus(BalanceController.roundUSD(Number(target.amountUSD)), targetPaid),
+      }, { transaction });
+
+      await PaymentAllocation.create({
+        depositTransactionId: depositTransactionId || null,
+        feeItemId: source.id,
+        studentId,
+        amountUSD: -amount,
+        createdBy: req.tokenData?.id || null,
+        metadata: { reallocation: true, targetFeeItemId: target.id, description: description || null },
+      }, { transaction });
+      await PaymentAllocation.create({
+        depositTransactionId: depositTransactionId || null,
+        feeItemId: target.id,
+        studentId,
+        amountUSD: amount - targetExcess,
+        createdBy: req.tokenData?.id || null,
+        metadata: { reallocation: true, sourceItemId: source.id, description: description || null },
+      }, { transaction });
+
+      if (targetExcess > 0.01) {
+        const monthly = await BalanceController.getOrCreateMonthlyItem(
+          await Student.findByPk(studentId, { transaction }) as Student,
+          (await Student.findByPk(studentId, { transaction }))?.representativeId || '',
+          transaction
+        );
+        await monthly.update({
+          paidUSD: BalanceController.roundUSD(Number(monthly.paidUSD) + targetExcess),
+          status: BalanceController.itemStatus(BalanceController.roundUSD(Number(monthly.amountUSD)), BalanceController.roundUSD(Number(monthly.paidUSD) + targetExcess)),
+        }, { transaction });
+        await PaymentAllocation.create({
+          depositTransactionId: depositTransactionId || null,
+          feeItemId: monthly.id,
+          studentId,
+          amountUSD: targetExcess,
+          createdBy: req.tokenData?.id || null,
+          metadata: { reallocationExcessToMonthly: true },
+        }, { transaction });
+      }
+
+      await transaction.commit();
+      if (source.category === 'MENSUALIDAD') {
+        const sourceStillPending = BalanceController.roundUSD(
+          Number(source.amountUSD) - Number(source.paidUSD)
+        );
+        if (sourceStillPending > 1.00) {
+          try {
+            await BillingService.applyProntoPagoRecargo(true);
+          } catch (prontoError: any) {
+            ErrorLog.createErrorLog(prontoError, 'Server', getErrorLocation('reallocatePaymentToItemProntoPago'));
+          }
+        }
+      }
+      await AuditLog.create({
+        userId: req.tokenData?.id,
+        action: 'REALLOCATE_PAYMENT_TO_ITEM',
+        details: {
+          studentId,
+          sourceItemId: source.id,
+          targetFeeItemId: target.id,
+          amountUSD: amount,
+          depositTransactionId: depositTransactionId || null,
+          timestamp: new Date().toISOString(),
+        },
+      });
+      return res.status(200).json({
+        result: true,
+        content: {
+          message: 'Pago reasignado entre ítems',
+          studentId,
+          sourceItemId: source.id,
+          targetFeeItemId: target.id,
+          amountUSD: amount,
+          studentBalanceChanged: false,
+        },
+        error: [],
+      });
+    } catch (error: any) {
+      await transaction.rollback();
+      ErrorLog.createErrorLog(error, 'Server', getErrorLocation('reallocatePaymentToItem'));
+      return res.status(500).json({ result: false, content: [], error: [error.message] });
+    }
+  };
+
   static getAccountStatement = async (req: Request, res: Response) => {
     try {
       const { id } = req.params;

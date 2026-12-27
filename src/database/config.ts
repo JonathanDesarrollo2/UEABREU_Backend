@@ -22,6 +22,8 @@ import SchoolFee from "./models/ScoolFee";
 import AdminPassword from "./models/AdminPassword";
 import AuditLog from "./models/auditLog";
 import ExchangeRate from "./models/exchangeRate";
+import FeeItem from "./models/feeItem";
+import PaymentAllocation from "./models/paymentAllocation";
 
 dotenv.config();
 
@@ -66,7 +68,9 @@ if (NODE_ENV === 'production') {
       SchoolFee,
       AdminPassword,   // ✅ NUEVO
        AuditLog,
-       ExchangeRate
+       ExchangeRate,
+       FeeItem,
+       PaymentAllocation
     ],
     logging: false,
     pool: {
@@ -101,7 +105,9 @@ if (NODE_ENV === 'production') {
       SchoolFee,
       AdminPassword,   // ✅ NUEVO
        AuditLog,
-       ExchangeRate
+       ExchangeRate,
+       FeeItem,
+       PaymentAllocation
     ],
     logging: false,
     pool: {

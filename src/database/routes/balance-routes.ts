@@ -90,6 +90,9 @@ router.post('/representative/:id/deposit',
   body('distribution').optional().isArray(),
   body('distribution.*.studentId').optional().isUUID(),
   body('distribution.*.amountUSD').optional().isFloat({ min: 0.01 }),
+  body('itemAllocations').optional().isArray(),
+  body('itemAllocations.*.feeItemId').optional().isUUID(),
+  body('itemAllocations.*.amountUSD').optional().isFloat({ min: 0.01 }),
   validateRoutes,
   BalanceController.manualDeposit
 );
@@ -206,6 +209,31 @@ router.post('/transaction/move',
   body('targetStudentId').isUUID().withMessage('ID de estudiante destino inválido'),
   validateRoutes,
   BalanceController.movePaymentBetweenStudents
+);
+
+router.get('/student/:studentId/pending-items',
+  authsession,
+  param('studentId').isUUID().withMessage('ID de estudiante inválido'),
+  validateRoutes,
+  BalanceController.getStudentPendingItems
+);
+
+router.get('/representative/:id/pending-items',
+  authsession,
+  param('id').isUUID().withMessage('ID de representante inválido'),
+  validateRoutes,
+  BalanceController.getRepresentativePendingItems
+);
+
+router.post('/reallocate-payment-to-item',
+  authsession,
+  body('studentId').isUUID().withMessage('ID de estudiante inválido'),
+  body('targetFeeItemId').isUUID().withMessage('ID de ítem destino inválido'),
+  body('sourceItemId').optional().isUUID().withMessage('ID de ítem origen inválido'),
+  body('amountUSD').isFloat({ min: 0.01 }).withMessage('Monto inválido'),
+  body('depositTransactionId').optional().isUUID().withMessage('ID de transacción inválido'),
+  validateRoutes,
+  BalanceController.reallocatePaymentToItem
 );
 
 // ========== ELIMINAR TRANSACCIÓN (SOLO ADMIN NIVEL 2) ==========

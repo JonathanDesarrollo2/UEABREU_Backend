@@ -10,8 +10,68 @@ import { BankAPI } from "../bank/bank-api";
 import SchoolFee from "../database/models/ScoolFee";
 import { getCurrentDate } from "../utility/dateHelper";
 import ExchangeRate from "../database/models/exchangeRate";
+import FeeItem from "../database/models/feeItem";
+import PaymentAllocation from "../database/models/paymentAllocation";
 
 export class BillingService {
+
+  private static roundUSD(value: number): number {
+    return Math.round((Number(value) || 0) * 100) / 100;
+  }
+
+  private static feeItemStatus(amount: number, paid: number): string {
+    const remaining = this.roundUSD(amount - paid);
+    if (remaining < -0.01) return 'credit';
+    if (remaining <= 0.01) return 'paid';
+    if (paid > 0) return 'partial';
+    return 'pending';
+  }
+
+  public static async ensureFeeItem(params: {
+    studentId: string;
+    representativeId: string;
+    periodKey: string;
+    category: string;
+    description: string;
+    amountUSD: number;
+    affectsProntoPago: boolean;
+    sourceTransactionId?: string | null;
+    transaction?: any;
+  }): Promise<FeeItem> {
+    const existing = await FeeItem.findOne({
+      where: {
+        studentId: params.studentId,
+        periodKey: params.periodKey,
+        category: params.category,
+        description: params.description,
+        status: { [Op.ne]: 'cancelled' },
+      },
+      transaction: params.transaction,
+    });
+    if (existing) {
+      const amount = this.roundUSD(Math.max(0, params.amountUSD));
+      if (amount > 0 && this.roundUSD(Number(existing.amountUSD)) !== amount) {
+        await existing.update({
+          amountUSD: amount,
+          status: this.feeItemStatus(amount, this.roundUSD(Number(existing.paidUSD))),
+        }, { transaction: params.transaction });
+      }
+      return existing;
+    }
+    return FeeItem.create({
+      studentId: params.studentId,
+      representativeId: params.representativeId,
+      periodKey: params.periodKey,
+      category: params.category,
+      description: params.description,
+      amountUSD: this.roundUSD(params.amountUSD),
+      paidUSD: 0,
+      affectsProntoPago: params.affectsProntoPago,
+      status: params.amountUSD > 0 ? 'pending' : 'paid',
+      sourceTransactionId: params.sourceTransactionId || null,
+      metadata: {},
+    }, { transaction: params.transaction });
+  }
 
   private static async chargeAugust2027Remaining(
     student: Student,
@@ -50,7 +110,7 @@ export class BillingService {
       throw new Error("Monto del anticipo de Agosto 2027 inválido");
     }
 
-    await Transaction.create({
+    const inscriptionTx = await Transaction.create({
       studentId: student.id,
       representativeId,
       type: TransactionType.FEE,
@@ -63,6 +123,17 @@ export class BillingService {
       balanceBefore: balance,
       balanceAfter: balance - usdHalf,
     }, { transaction: t });
+    await this.ensureFeeItem({
+      studentId: student.id!,
+      representativeId,
+      periodKey: 'AGOSTO_2027_50',
+      category: 'AGOSTO_2027',
+      description: 'Mensualidad Agosto 2027 (50% restante)',
+      amountUSD: usdHalf,
+      affectsProntoPago: false,
+      sourceTransactionId: inscriptionTx.id,
+      transaction: t,
+    });
     return true;
   }
 
@@ -291,7 +362,7 @@ export class BillingService {
             monthlyUSD = Math.round(monthlyUSD * 100) / 100;
             const monthlyBS = Math.round(monthlyUSD * bcvRate * 100) / 100;
 
-            await Transaction.create({
+            const adminTx = await Transaction.create({
               studentId: student.id,
               representativeId,
               type: TransactionType.FEE,
@@ -320,7 +391,7 @@ export class BillingService {
           // Inscripción
           const usdInscr = fees.inscriptionFeeUSD!;
           const bsInscr = Math.round(usdInscr * bcvRate * 100) / 100;
-          await Transaction.create({
+          const inscriptionTx = await Transaction.create({
             studentId: student.id,
             representativeId,
             type: TransactionType.FEE,
@@ -334,12 +405,23 @@ export class BillingService {
             balanceAfter: currentBalanceUSD - usdInscr,
           }, { transaction: t });
           currentBalanceUSD -= usdInscr;
+          await this.ensureFeeItem({
+            studentId: student.id!,
+            representativeId,
+            periodKey: 'INSCRIPCION_2026_2027',
+            category: 'INSCRIPCION',
+            description: 'Inscripción año escolar 2026-2027',
+            amountUSD: usdInscr,
+            affectsProntoPago: false,
+            sourceTransactionId: inscriptionTx.id,
+            transaction: t,
+          });
 
           // Admin (solo NUEVOS)
           if (isNewStudent) {
             const usdAdmin = fees.administrativeFeeUSD!;
             const bsAdmin = Math.round(usdAdmin * bcvRate * 100) / 100;
-            await Transaction.create({
+            const adminTx = await Transaction.create({
               studentId: student.id,
               representativeId,
               type: TransactionType.FEE,
@@ -353,13 +435,24 @@ export class BillingService {
               balanceAfter: currentBalanceUSD - usdAdmin,
             }, { transaction: t });
             currentBalanceUSD -= usdAdmin;
+            await this.ensureFeeItem({
+              studentId: student.id!,
+              representativeId,
+              periodKey: 'ADMIN_2026_2027',
+              category: 'ADMINISTRATIVO',
+              description: 'Gasto administrativo (nuevo ingreso)',
+              amountUSD: usdAdmin,
+              affectsProntoPago: false,
+              sourceTransactionId: adminTx.id,
+              transaction: t,
+            });
           }
 
           // Agosto 2027 (100% si es dic+, 50% si es antes)
           if (isDecOrLater) {
             const usdFull = Math.round(fees.august2027HalfPaymentUSD! * 2 * 100) / 100;
             const bsFull = Math.round(usdFull * bcvRate * 100) / 100;
-            await Transaction.create({
+            const inscriptionTx = await Transaction.create({
               studentId: student.id,
               representativeId,
               type: TransactionType.FEE,
@@ -373,10 +466,21 @@ export class BillingService {
               balanceAfter: currentBalanceUSD - usdFull,
             }, { transaction: t });
             currentBalanceUSD -= usdFull;
+            await this.ensureFeeItem({
+              studentId: student.id!,
+              representativeId,
+              periodKey: 'AGOSTO_2027_50',
+              category: 'AGOSTO_2027',
+              description: 'Mensualidad Agosto 2027 (pago completo)',
+              amountUSD: usdFull,
+              affectsProntoPago: false,
+              sourceTransactionId: inscriptionTx.id,
+              transaction: t,
+            });
           } else {
             const usdHalf = fees.august2027HalfPaymentUSD!;
             const bsHalf = Math.round(usdHalf * bcvRate * 100) / 100;
-            await Transaction.create({
+            const augustHalfTx = await Transaction.create({
               studentId: student.id,
               representativeId,
               type: TransactionType.FEE,
@@ -390,6 +494,17 @@ export class BillingService {
               balanceAfter: currentBalanceUSD - usdHalf,
             }, { transaction: t });
             currentBalanceUSD -= usdHalf;
+            await this.ensureFeeItem({
+              studentId: student.id!,
+              representativeId,
+              periodKey: 'AGOSTO_2027_50',
+              category: 'AGOSTO_2027',
+              description: 'Anticipo 50% mensualidad Agosto 2027',
+              amountUSD: usdHalf,
+              affectsProntoPago: false,
+              sourceTransactionId: augustHalfTx.id,
+              transaction: t,
+            });
           }
 
           await student.update({ hasPaidInscription: true }, { transaction: t });
@@ -440,7 +555,7 @@ export class BillingService {
             monthlyUSD = Math.round(monthlyUSD * 100) / 100;
             const monthlyBS = Math.round(monthlyUSD * bcvRate * 100) / 100;
 
-            await Transaction.create({
+             const monthlyTx = await Transaction.create({
               studentId: student.id,
               representativeId,
               type: TransactionType.FEE,
@@ -454,6 +569,19 @@ export class BillingService {
               balanceAfter: currentBalanceUSD - monthlyUSD,
             }, { transaction: t });
             currentBalanceUSD -= monthlyUSD;
+            if (y > 2026) {
+              await this.ensureFeeItem({
+                studentId: student.id!,
+                representativeId,
+                periodKey: `${y}-${String(m + 1).padStart(2, '0')}`,
+                category: 'MENSUALIDAD',
+                description: desc,
+                amountUSD: monthlyUSD,
+                affectsProntoPago: true,
+                sourceTransactionId: monthlyTx.id,
+                transaction: t,
+              });
+            }
           }
 
           cursor.setMonth(cursor.getMonth() + 1);
@@ -470,7 +598,7 @@ export class BillingService {
         if (!student.hasPaidInscription) {
           const usd = fees.inscriptionFeeUSD!;
           const bs = Math.round(usd * bcvRate * 100) / 100;
-          await Transaction.create({
+           const inscriptionTx = await Transaction.create({
             studentId: student.id,
             representativeId,
             type: TransactionType.FEE,
@@ -484,10 +612,21 @@ export class BillingService {
             balanceAfter: currentBalanceUSD - usd,
           }, { transaction: t });
           currentBalanceUSD -= usd;
+          await this.ensureFeeItem({
+            studentId: student.id!,
+            representativeId,
+            periodKey: 'INSCRIPCION_2026_2027',
+            category: 'INSCRIPCION',
+            description: 'Inscripción año escolar 2026-2027',
+            amountUSD: usd,
+            affectsProntoPago: false,
+            sourceTransactionId: inscriptionTx.id,
+            transaction: t,
+          });
 
           const usdAdmin = fees.administrativeFeeUSD!;
           const bsAdmin = Math.round(usdAdmin * bcvRate * 100) / 100;
-          await Transaction.create({
+          const adminTx = await Transaction.create({
             studentId: student.id,
             representativeId,
             type: TransactionType.FEE,
@@ -501,10 +640,21 @@ export class BillingService {
             balanceAfter: currentBalanceUSD - usdAdmin,
           }, { transaction: t });
           currentBalanceUSD -= usdAdmin;
+          await this.ensureFeeItem({
+            studentId: student.id!,
+            representativeId,
+            periodKey: 'ADMIN_2026_2027',
+            category: 'ADMINISTRATIVO',
+            description: 'Gasto administrativo (nuevo ingreso)',
+            amountUSD: usdAdmin,
+            affectsProntoPago: false,
+            sourceTransactionId: adminTx.id,
+            transaction: t,
+          });
 
           const usdAgo = fees.august2027HalfPaymentUSD!;
           const bsAgo = Math.round(usdAgo * bcvRate * 100) / 100;
-          await Transaction.create({
+          const augustTx = await Transaction.create({
             studentId: student.id,
             representativeId,
             type: TransactionType.FEE,
@@ -518,6 +668,17 @@ export class BillingService {
             balanceAfter: currentBalanceUSD - usdAgo,
           }, { transaction: t });
           currentBalanceUSD -= usdAgo;
+          await this.ensureFeeItem({
+            studentId: student.id!,
+            representativeId,
+            periodKey: 'AGOSTO_2027_50',
+            category: 'AGOSTO_2027',
+            description: 'Anticipo 50% mensualidad Agosto 2027',
+            amountUSD: usdAgo,
+            affectsProntoPago: false,
+            sourceTransactionId: augustTx.id,
+            transaction: t,
+          });
 
           await student.update({ hasPaidInscription: true }, { transaction: t });
         }
@@ -544,7 +705,7 @@ export class BillingService {
             let monthlyUSD = fees.monthlyFeeUSD! * (1 - exoneration / 100);
             monthlyUSD = Math.round(monthlyUSD * 100) / 100;
             const monthlyBS = Math.round(monthlyUSD * bcvRate * 100) / 100;
-            await Transaction.create({
+            const monthlyTx = await Transaction.create({
               studentId: student.id,
               representativeId,
               type: TransactionType.FEE,
@@ -558,6 +719,19 @@ export class BillingService {
               balanceAfter: currentBalanceUSD - monthlyUSD,
             }, { transaction: t });
             currentBalanceUSD -= monthlyUSD;
+            if (year > 2026) {
+              await this.ensureFeeItem({
+                studentId: student.id!,
+                representativeId,
+                periodKey: `${year}-${String(month + 1).padStart(2, '0')}`,
+                category: 'MENSUALIDAD',
+                description: desc,
+                amountUSD: monthlyUSD,
+                affectsProntoPago: true,
+                sourceTransactionId: monthlyTx.id,
+                transaction: t,
+              });
+            }
           }
         }
 
@@ -825,7 +999,7 @@ export class BillingService {
 
       const currentBalanceUSD = student.balance || 0;
 
-      await Transaction.create({
+      const monthlyTx = await Transaction.create({
         studentId: student.id,
         representativeId,
         type: TransactionType.FEE,
@@ -838,6 +1012,19 @@ export class BillingService {
         balanceBefore: currentBalanceUSD,
         balanceAfter: Math.round((currentBalanceUSD - monthlyUSD) * 100) / 100,
       }, { transaction: t });
+      if (year > 2026) {
+        await this.ensureFeeItem({
+          studentId: student.id!,
+          representativeId,
+          periodKey: `${year}-${String(month + 1).padStart(2, '0')}`,
+          category: 'MENSUALIDAD',
+          description: desc,
+          amountUSD: monthlyUSD,
+          affectsProntoPago: true,
+          sourceTransactionId: monthlyTx.id,
+          transaction: t,
+        });
+      }
 
       await student.update(
         { balance: Math.round((currentBalanceUSD - monthlyUSD) * 100) / 100 },
@@ -911,7 +1098,7 @@ export class BillingService {
             });
 
             if (!existingMensualidad) {
-              await Transaction.create({
+              const monthlyTx = await Transaction.create({
                 studentId: student.id,
                 representativeId: student.representativeId!,
                 type: TransactionType.FEE,
@@ -926,6 +1113,18 @@ export class BillingService {
               });
               currentBalanceUSD -= feeUSD;
               await student.update({ balance: currentBalanceUSD });
+              if (year > 2026) {
+                await this.ensureFeeItem({
+                  studentId: student.id!,
+                  representativeId: student.representativeId!,
+                  periodKey: `${year}-${String(month + 1).padStart(2, '0')}`,
+                  category: 'MENSUALIDAD',
+                  description: descMensualidad,
+                  amountUSD: feeUSD,
+                  affectsProntoPago: true,
+                  sourceTransactionId: monthlyTx.id,
+                });
+              }
             }
           }
         }
@@ -995,10 +1194,36 @@ export class BillingService {
 
     for (const student of students) {
       const currentBalanceUSD = student.balance || 0;
+      let monthlyItem: FeeItem | null = null;
+      if (year === 2026 && month === 11) {
+        monthlyItem = await FeeItem.findOne({
+          where: {
+            studentId: student.id,
+            periodKey: 'LEGACY_MENSUALIDAD',
+            category: 'MENSUALIDAD',
+            status: { [Op.ne]: 'cancelled' },
+          },
+        });
+      } else {
+        const periodKey = `${year}-${String(month + 1).padStart(2, '0')}`;
+        monthlyItem = await FeeItem.findOne({
+          where: {
+            studentId: student.id,
+            periodKey,
+            category: 'MENSUALIDAD',
+            status: { [Op.ne]: 'cancelled' },
+          },
+        });
+      }
 
-      // ⚠️ CAMBIO AQUÍ: Solo aplicar el recargo si la deuda supera 1 USD.
-      // Si la deuda es -0.50, se salta. Si la deuda es -1.00, se salta.
-      if (currentBalanceUSD >= -1.00) continue;
+      if (monthlyItem) {
+        const pendingMensualidad = this.roundUSD(
+          Number(monthlyItem.amountUSD) - Number(monthlyItem.paidUSD)
+        );
+        if (pendingMensualidad <= 1.00) continue;
+      } else if (currentBalanceUSD >= -1.00) {
+        continue;
+      }
 
       // ¿Ya tiene el recargo este mes? → saltar (idempotencia)
       const existingRecargo = await Transaction.findOne({
@@ -1018,7 +1243,7 @@ export class BillingService {
         continue;
       }
 
-      await Transaction.create({
+      const recargoTx = await Transaction.create({
         studentId: student.id,
         representativeId: student.representativeId!,
         type: TransactionType.FEE,
@@ -1031,6 +1256,18 @@ export class BillingService {
         balanceBefore: currentBalanceUSD,
         balanceAfter: Math.round((currentBalanceUSD - recargoUSD) * 100) / 100,
       });
+
+      if (monthlyItem) {
+        const itemAmount = this.roundUSD(Number(monthlyItem.amountUSD) + recargoUSD);
+        await monthlyItem.update({
+          amountUSD: itemAmount,
+          status: this.feeItemStatus(itemAmount, this.roundUSD(Number(monthlyItem.paidUSD))),
+          metadata: {
+            ...(monthlyItem.metadata || {}),
+            lastProntoPagoRecargoTransactionId: recargoTx.id,
+          },
+        });
+      }
 
       await student.update({
         balance: Math.round((currentBalanceUSD - recargoUSD) * 100) / 100
@@ -1311,8 +1548,37 @@ public static async revertProntoPagoIfPaidOnTime(
       return { reverted: false, reason: 'recargo_amount_zero' };
     }
 
-    // ⚠️ Regla clave: si aún queda deuda, no se revierte
-    if (currentBalance + recargoAmount < 0) {
+    let monthlyItem: FeeItem | null = null;
+    if (year === 2026 && month === 11) {
+      monthlyItem = await FeeItem.findOne({
+        where: {
+          studentId: student.id,
+          periodKey: 'LEGACY_MENSUALIDAD',
+          category: 'MENSUALIDAD',
+          status: { [Op.ne]: 'cancelled' },
+        },
+        transaction,
+      });
+    } else {
+      monthlyItem = await FeeItem.findOne({
+        where: {
+          studentId: student.id,
+          periodKey: `${year}-${String(month + 1).padStart(2, '0')}`,
+          category: 'MENSUALIDAD',
+          status: { [Op.ne]: 'cancelled' },
+        },
+        transaction,
+      });
+    }
+
+    if (monthlyItem) {
+      const pendingMensualidad = this.roundUSD(
+        Number(monthlyItem.amountUSD) - Number(monthlyItem.paidUSD)
+      );
+      if (pendingMensualidad > 1.00) {
+        return { reverted: false, reason: 'still_has_debt_after_reversal' };
+      }
+    } else if (currentBalance + recargoAmount < 0) {
       return { reverted: false, reason: 'still_has_debt_after_reversal' };
     }
 
@@ -1347,6 +1613,18 @@ public static async revertProntoPagoIfPaidOnTime(
     }, { transaction });
 
     await student.update({ balance: balanceAfter }, { transaction });
+
+    if (monthlyItem) {
+      const itemAmount = this.roundUSD(Math.max(0, Number(monthlyItem.amountUSD) - recargoAmount));
+      await monthlyItem.update({
+        amountUSD: itemAmount,
+        status: this.feeItemStatus(itemAmount, this.roundUSD(Number(monthlyItem.paidUSD))),
+        metadata: {
+          ...(monthlyItem.metadata || {}),
+          lastProntoPagoReversalTransactionId: recargoTx.id,
+        },
+      }, { transaction });
+    }
 
     console.log(
       `🔄 Pronto pago revertido para estudiante ${student.id} ` +

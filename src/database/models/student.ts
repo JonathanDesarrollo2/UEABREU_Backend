@@ -7,6 +7,7 @@ import { typestudent_full } from "../types/student";
 import Representative from "./representative";
 import UserLogin from "./userlogin";
 import StudentSchedule from "./StudentSchedule";
+import FeeItem from "./feeItem";
 
 @Table({
   tableName: 'student',
@@ -173,4 +174,7 @@ export default class Student extends Model<typestudent_full> {
 
   @HasMany(() => StudentSchedule)
   declare studentSchedules?: StudentSchedule[];
+
+  @HasMany(() => FeeItem)
+  declare feeItems?: FeeItem[];
 }
