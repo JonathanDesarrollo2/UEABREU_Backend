@@ -10,7 +10,7 @@ import { BankAPI } from "../bank/bank-api";
 import SchoolFee from "../database/models/ScoolFee";
 import { getCurrentDate } from "../utility/dateHelper";
 import ExchangeRate from "../database/models/exchangeRate";
-import FeeItem from "../database/models/feeItem";
+import FeeItem, { isMigrationMarker } from "../database/models/feeItem";
 import PaymentAllocation from "../database/models/paymentAllocation";
 
 export class BillingService {
@@ -21,8 +21,8 @@ export class BillingService {
 
   private static feeItemStatus(amount: number, paid: number): string {
     const remaining = this.roundUSD(amount - paid);
-    if (remaining < -0.01) return 'credit';
-    if (remaining <= 0.01) return 'paid';
+    if (remaining < 0) return 'credit';
+    if (remaining === 0) return 'paid';
     if (paid > 0) return 'partial';
     return 'pending';
   }
@@ -48,17 +48,11 @@ export class BillingService {
       },
       transaction: params.transaction,
     });
-    if (existing) {
-      const amount = this.roundUSD(Math.max(0, params.amountUSD));
-      if (amount > 0 && this.roundUSD(Number(existing.amountUSD)) !== amount) {
-        await existing.update({
-          amountUSD: amount,
-          status: this.feeItemStatus(amount, this.roundUSD(Number(existing.paidUSD))),
-        }, { transaction: params.transaction });
-      }
-      return existing;
+    if (existing) return existing;
+    if (params.category === 'MENSUALIDAD' && !params.transaction) {
+      throw new Error('La creación de mensualidades requiere una transacción');
     }
-    return FeeItem.create({
+    const item = await FeeItem.create({
       studentId: params.studentId,
       representativeId: params.representativeId,
       periodKey: params.periodKey,
@@ -71,6 +65,46 @@ export class BillingService {
       sourceTransactionId: params.sourceTransactionId || null,
       metadata: {},
     }, { transaction: params.transaction });
+    if (params.category === 'MENSUALIDAD') {
+      const previous = await FeeItem.findAll({
+        where: {
+          studentId: params.studentId,
+          category: 'MENSUALIDAD',
+          status: { [Op.ne]: 'cancelled' },
+        },
+        order: [['periodKey', 'ASC'], ['id', 'ASC']],
+        transaction: params.transaction,
+        lock: params.transaction.LOCK.UPDATE,
+      });
+      if (previous.length > 0) {
+        let remaining = this.roundUSD(Number(item.amountUSD) - Number(item.paidUSD));
+        for (const source of previous) {
+          if (source.id === item.id || (source.periodKey !== 'LEGACY_MENSUALIDAD' && source.periodKey >= item.periodKey)) continue;
+          const credit = Math.max(0, this.roundUSD(Number(source.paidUSD) - Number(source.amountUSD)));
+          const transfer = Math.min(remaining, credit);
+          if (transfer <= 0) continue;
+          const sourcePaid = this.roundUSD(Number(source.paidUSD) - transfer);
+          const itemPaid = this.roundUSD(Number(item.paidUSD) + transfer);
+          await source.update({
+            paidUSD: sourcePaid,
+            status: this.feeItemStatus(Number(source.amountUSD), sourcePaid),
+          }, { transaction: params.transaction });
+          await item.update({
+            paidUSD: itemPaid,
+            status: this.feeItemStatus(Number(item.amountUSD), itemPaid),
+          }, { transaction: params.transaction });
+          await PaymentAllocation.bulkCreate([
+            { studentId: params.studentId, feeItemId: source.id, amountUSD: -transfer,
+              metadata: { monthlyCreditTransfer: true, targetFeeItemId: item.id } },
+            { studentId: params.studentId, feeItemId: item.id, amountUSD: transfer,
+              metadata: { monthlyCreditTransfer: true, sourceFeeItemId: source.id } },
+          ], { transaction: params.transaction });
+          remaining = this.roundUSD(remaining - transfer);
+          if (remaining <= 0) break;
+        }
+      }
+    }
+    return item;
   }
 
   private static async chargeAugust2027Remaining(
@@ -761,7 +795,7 @@ export class BillingService {
               let monthlyUSD = fees.monthlyFeeUSD! * (1 - exoneration / 100);
               monthlyUSD = Math.round(monthlyUSD * 100) / 100;
               const monthlyBS = Math.round(monthlyUSD * bcvRate * 100) / 100;
-              await Transaction.create({
+              const monthlyTx = await Transaction.create({
                 studentId: student.id,
                 representativeId,
                 type: TransactionType.FEE,
@@ -775,6 +809,19 @@ export class BillingService {
                 balanceAfter: currentBalanceUSD - monthlyUSD,
               }, { transaction: t });
               currentBalanceUSD -= monthlyUSD;
+              if (year > 2026) {
+                await this.ensureFeeItem({
+                  studentId: student.id!,
+                  representativeId,
+                  periodKey: `${year}-${String(month + 1).padStart(2, '0')}`,
+                  category: 'MENSUALIDAD',
+                  description: desc,
+                  amountUSD: monthlyUSD,
+                  affectsProntoPago: true,
+                  sourceTransactionId: monthlyTx.id,
+                  transaction: t,
+                });
+              }
             }
             cursor.setMonth(cursor.getMonth() + 1);
           }
@@ -927,7 +974,7 @@ export class BillingService {
   ): Promise<{ applied: boolean; reason?: string; amountUSD?: number }> {
     const t = externalTransaction || await sequelize.transaction();
     try {
-      const student = await Student.findByPk(studentId, { transaction: t });
+      const student = await Student.findByPk(studentId, { transaction: t, lock: t.LOCK.UPDATE });
       if (!student) {
         if (!externalTransaction) await t.rollback();
         return { applied: false, reason: 'student_not_found' };
@@ -1072,7 +1119,10 @@ export class BillingService {
         }
       });
 
-      for (const student of students) {
+      for (const listedStudent of students) {
+        await sequelize.transaction(async t => {
+        const student = await Student.findByPk(listedStudent.id, { transaction: t, lock: t.LOCK.UPDATE });
+        if (!student) throw new Error('Estudiante no encontrado al aplicar mensualidad');
         let currentBalanceUSD = student.balance || 0;
 
         // 1. Mensualidad del mes actual (excepto agosto)
@@ -1094,7 +1144,8 @@ export class BillingService {
                   [Op.gte]: new Date(year, month, 1),
                   [Op.lt]: new Date(year, month + 1, 1)
                 }
-              }
+              },
+              transaction: t,
             });
 
             if (!existingMensualidad) {
@@ -1110,9 +1161,9 @@ export class BillingService {
                 status: TransactionStatus.COMPLETED,
                 balanceBefore: currentBalanceUSD,
                 balanceAfter: currentBalanceUSD - feeUSD,
-              });
+              }, { transaction: t });
               currentBalanceUSD -= feeUSD;
-              await student.update({ balance: currentBalanceUSD });
+              await student.update({ balance: currentBalanceUSD }, { transaction: t });
               if (year > 2026) {
                 await this.ensureFeeItem({
                   studentId: student.id!,
@@ -1123,23 +1174,25 @@ export class BillingService {
                   amountUSD: feeUSD,
                   affectsProntoPago: true,
                   sourceTransactionId: monthlyTx.id,
+                  transaction: t,
                 });
               }
             }
           }
         }
+        });
 
         // 2. Completar agosto desde diciembre 2026.
         if (fees.schoolYear === '2026-2027' && ((year === 2026 && month >= 11) || year > 2026)) {
           const t = await sequelize.transaction();
           try {
-            if (!student.id) throw new Error("Estudiante sin identificador");
-            await this.applyAugust2027Remaining(student.id, Number(fees.august2027HalfPaymentUSD), bcvRate, t);
+            if (!listedStudent.id) throw new Error("Estudiante sin identificador");
+            await this.applyAugust2027Remaining(listedStudent.id, Number(fees.august2027HalfPaymentUSD), bcvRate, t);
             await t.commit();
           } catch (error: any) {
             await t.rollback();
             // 🔥 BLINDAJE: No lanzar el error para que el bucle continúe con los demás estudiantes
-            console.error(`⚠️ Error aplicando 50% agosto a estudiante ${student.id}:`, error.message);
+            console.error(`⚠️ Error aplicando 50% agosto a estudiante ${listedStudent.id}:`, error.message);
           }
         }
       }
@@ -1148,22 +1201,24 @@ export class BillingService {
     }
   }
 
-  /**
+    /**
    * Aplica el recargo por pronto pago vencido a todos los estudiantes
-   * con deuda que aún no lo tengan este mes.
+   * con deuda en la mensualidad del mes en curso que aún no lo tengan.
    *
    * - Se ejecuta todos los días a las 00:05.
    * - Solo actúa a partir del día siguiente al deadline (ej: día 11).
    * - Idempotente: los que ya tienen el recargo del mes se saltan.
-   * - Se puede forzar la ejecución con `force=true` para correcciones puntuales.
+   * - Evalúa el ítem de mensualidad (tolerancia $1), no deudas externas como
+   *   50% Agosto 2027, inscripción o administrativo.
+   * - El recargo queda visible en transaction, pero se absorbe dentro del
+   *   amountUSD del ítem de mensualidad (no crea un ítem nuevo).
+   * - Se puede forzar la ejecución con `force=true`.
    */
   static async applyProntoPagoRecargo(force: boolean = false) {
     const today = await getCurrentDate();
     const fees = await this.getSchoolFees();
     const deadlineDay = fees.prontoPagoDeadlineDay || 10;
 
-    // Solo se ejecuta a partir del día siguiente al deadline.
-    // Si force=true, ignora esta verificación.
     if (!force && today.getDate() <= deadlineDay) return;
 
     const year = today.getFullYear();
@@ -1192,96 +1247,124 @@ export class BillingService {
     let applied = 0;
     let skipped = 0;
 
-    for (const student of students) {
-      const currentBalanceUSD = student.balance || 0;
-      let monthlyItem: FeeItem | null = null;
-      if (year === 2026 && month === 11) {
-        monthlyItem = await FeeItem.findOne({
-          where: {
-            studentId: student.id,
-            periodKey: 'LEGACY_MENSUALIDAD',
-            category: 'MENSUALIDAD',
-            status: { [Op.ne]: 'cancelled' },
-          },
-        });
-      } else {
-        const periodKey = `${year}-${String(month + 1).padStart(2, '0')}`;
-        monthlyItem = await FeeItem.findOne({
-          where: {
-            studentId: student.id,
-            periodKey,
-            category: 'MENSUALIDAD',
-            status: { [Op.ne]: 'cancelled' },
-          },
-        });
-      }
+    for (const listedStudent of students) {
+      try {
+        const didApply = await sequelize.transaction(async transaction => {
+          const student = await Student.findByPk(listedStudent.id, { transaction, lock: transaction.LOCK.UPDATE });
+          if (!student) throw new Error('Estudiante no encontrado al aplicar recargo');
 
-      if (monthlyItem) {
-        const pendingMensualidad = this.roundUSD(
-          Number(monthlyItem.amountUSD) - Number(monthlyItem.paidUSD)
-        );
-        if (pendingMensualidad <= 1.00) continue;
-      } else if (currentBalanceUSD >= -1.00) {
-        continue;
-      }
+          const currentBalanceUSD = Number(student.balance);
 
-      // ¿Ya tiene el recargo este mes? → saltar (idempotencia)
-      const existingRecargo = await Transaction.findOne({
-        where: {
-          studentId: student.id,
-          type: TransactionType.FEE,
-          description: descRecargo,
-          createdAt: {
-            [Op.gte]: new Date(year, month, 1),
-            [Op.lt]: new Date(year, month + 1, 1)
+          const items = await FeeItem.findAll({
+            where: { studentId: student.id, status: { [Op.ne]: 'cancelled' } },
+            order: [['id', 'ASC']],
+            transaction,
+            lock: transaction.LOCK.UPDATE,
+          });
+
+          // Consideramos que el estudiante maneja ítems si tiene cualquier ítem de categoría MENSUALIDAD
+          const hasMonthlyItems = items.some(item => item.category === 'MENSUALIDAD');
+          const periodKey = year === 2026 && month === 11
+            ? 'LEGACY_MENSUALIDAD'
+            : `${year}-${String(month + 1).padStart(2, '0')}`;
+
+          const monthlyItem = hasMonthlyItems
+            ? items.find(item =>
+                item.category === 'MENSUALIDAD' &&
+                (item.periodKey === periodKey ||
+                  (year === 2026 && month === 11 && isMigrationMarker(item)))
+              )
+            : undefined;
+
+          if (hasMonthlyItems) {
+            const itemBalance = this.roundUSD(
+              items.reduce((sum, item) => sum + Number(item.paidUSD) - Number(item.amountUSD), 0)
+            );
+            if (itemBalance !== this.roundUSD(currentBalanceUSD)) {
+              throw new Error(`Los ítems del estudiante ${student.id} no coinciden con su saldo`);
+            }
+
+            if (!monthlyItem) {
+              // Si no existe el ítem del mes actual, no hay mensualidad que cobrar en este recargo
+              return false;
+            }
+
+            const pendingMensualidad = this.roundUSD(
+              Number(monthlyItem.amountUSD) - Number(monthlyItem.paidUSD)
+            );
+            if (pendingMensualidad <= 1.00) {
+              return false;
+            }
+          } else {
+            // Fallback legado para estudiantes aún sin ítems
+            if (currentBalanceUSD >= -1) {
+              return false;
+            }
           }
-        }
-      });
 
-      if (existingRecargo) {
-        skipped++;
-        continue;
-      }
+          const existingRecargo = await Transaction.findOne({
+            where: {
+              studentId: student.id,
+              type: TransactionType.FEE,
+              description: descRecargo,
+              createdAt: {
+                [Op.gte]: new Date(year, month, 1),
+                [Op.lt]: new Date(year, month + 1, 1)
+              }
+            },
+            transaction,
+          });
+          if (existingRecargo) return false;
 
-      const recargoTx = await Transaction.create({
-        studentId: student.id,
-        representativeId: student.representativeId!,
-        type: TransactionType.FEE,
-        amount: recargoBS,
-        amountUSD: recargoUSD,
-        bcvRate,
-        description: descRecargo,
-        paymentMethod: PaymentMethod.CASH,
-        status: TransactionStatus.COMPLETED,
-        balanceBefore: currentBalanceUSD,
-        balanceAfter: Math.round((currentBalanceUSD - recargoUSD) * 100) / 100,
-      });
+          const recargoTx = await Transaction.create({
+            studentId: student.id,
+            representativeId: student.representativeId!,
+            type: TransactionType.FEE,
+            amount: recargoBS,
+            amountUSD: recargoUSD,
+            bcvRate,
+            description: descRecargo,
+            paymentMethod: PaymentMethod.CASH,
+            status: TransactionStatus.COMPLETED,
+            balanceBefore: currentBalanceUSD,
+            balanceAfter: Math.round((currentBalanceUSD - recargoUSD) * 100) / 100,
+          }, { transaction });
 
-      if (monthlyItem) {
-        const itemAmount = this.roundUSD(Number(monthlyItem.amountUSD) + recargoUSD);
-        await monthlyItem.update({
-          amountUSD: itemAmount,
-          status: this.feeItemStatus(itemAmount, this.roundUSD(Number(monthlyItem.paidUSD))),
-          metadata: {
-            ...(monthlyItem.metadata || {}),
-            lastProntoPagoRecargoTransactionId: recargoTx.id,
-          },
+          if (monthlyItem) {
+            const itemAmount = this.roundUSD(Number(monthlyItem.amountUSD) + recargoUSD);
+            await monthlyItem.update({
+              amountUSD: itemAmount,
+              status: this.feeItemStatus(itemAmount, this.roundUSD(Number(monthlyItem.paidUSD))),
+              metadata: { ...(monthlyItem.metadata || {}), lastProntoPagoRecargoTransactionId: recargoTx.id },
+            }, { transaction });
+          }
+
+          await student.update({
+            balance: this.roundUSD(currentBalanceUSD - recargoUSD)
+          }, { transaction });
+
+          return true;
         });
+
+        if (didApply) applied++;
+        else skipped++;
+      } catch (error: any) {
+        console.error(
+          `⚠️ [pronto-pago] Error procesando estudiante ${listedStudent.id}:`,
+          error?.message || error
+        );
+        skipped++;
+        // No relanzar para que el bucle continúe con los demás estudiantes
       }
-
-      await student.update({
-        balance: Math.round((currentBalanceUSD - recargoUSD) * 100) / 100
-      });
-
-      applied++;
     }
 
     console.log(
       `✅ [pronto-pago] Recargo ${monthNames[month]} ${year}: ` +
-      `aplicado a ${applied} estudiantes, ${skipped} ya lo tenían.`
+      `aplicado a ${applied} estudiantes, ${skipped} omitidos/con error.`
     );
   }
 
+  
   static async applyInscriptionFees(
     studentId: string,
     representativeId: string,
@@ -1480,7 +1563,6 @@ public static async revertProntoPagoIfPaidOnTime(
   paymentDateStr: string,
   transaction: any
 ): Promise<{ reverted: boolean; amountUSD?: number; reason?: string }> {
-  try {
     // 1. Parsear la fecha SIN usar new Date() para evitar problemas de TZ
     const [yearStr, monthStr, dayStr] = String(paymentDateStr).slice(0, 10).split('-');
     const year = parseInt(yearStr, 10);
@@ -1548,18 +1630,20 @@ public static async revertProntoPagoIfPaidOnTime(
       return { reverted: false, reason: 'recargo_amount_zero' };
     }
 
+    const candidateLegacyItem = await FeeItem.findOne({
+      where: {
+        studentId: student.id,
+        periodKey: 'LEGACY_MENSUALIDAD',
+        category: 'MENSUALIDAD',
+        status: { [Op.ne]: 'cancelled' },
+      },
+      transaction,
+    });
+    const legacyItem = candidateLegacyItem && isMigrationMarker(candidateLegacyItem) ? candidateLegacyItem : null;
     let monthlyItem: FeeItem | null = null;
-    if (year === 2026 && month === 11) {
-      monthlyItem = await FeeItem.findOne({
-        where: {
-          studentId: student.id,
-          periodKey: 'LEGACY_MENSUALIDAD',
-          category: 'MENSUALIDAD',
-          status: { [Op.ne]: 'cancelled' },
-        },
-        transaction,
-      });
-    } else {
+    if (legacyItem && year === 2026 && month === 11) {
+      monthlyItem = legacyItem;
+    } else if (legacyItem) {
       monthlyItem = await FeeItem.findOne({
         where: {
           studentId: student.id,
@@ -1578,6 +1662,8 @@ public static async revertProntoPagoIfPaidOnTime(
       if (pendingMensualidad > 1.00) {
         return { reverted: false, reason: 'still_has_debt_after_reversal' };
       }
+    } else if (legacyItem) {
+      return { reverted: false, reason: 'monthly_item_not_found' };
     } else if (currentBalance + recargoAmount < 0) {
       return { reverted: false, reason: 'still_has_debt_after_reversal' };
     }
@@ -1615,7 +1701,8 @@ public static async revertProntoPagoIfPaidOnTime(
     await student.update({ balance: balanceAfter }, { transaction });
 
     if (monthlyItem) {
-      const itemAmount = this.roundUSD(Math.max(0, Number(monthlyItem.amountUSD) - recargoAmount));
+      const itemAmount = this.roundUSD(Number(monthlyItem.amountUSD) - recargoAmount);
+      if (itemAmount < 0) throw new Error('El monto del ítem no cubre el recargo a revertir');
       await monthlyItem.update({
         amountUSD: itemAmount,
         status: this.feeItemStatus(itemAmount, this.roundUSD(Number(monthlyItem.paidUSD))),
@@ -1632,9 +1719,5 @@ public static async revertProntoPagoIfPaidOnTime(
     );
 
     return { reverted: true, amountUSD: recargoAmount };
-  } catch (error: any) {
-    console.error('⚠️ Error en revertProntoPagoIfPaidOnTime:', error.message);
-    return { reverted: false, reason: `error: ${error.message}` };
-  }
 }
 }

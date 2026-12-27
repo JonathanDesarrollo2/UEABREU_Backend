@@ -207,6 +207,9 @@ router.post('/transaction/move',
   authsession,
   body('transactionId').isUUID().withMessage('ID de transacción inválido'),
   body('targetStudentId').isUUID().withMessage('ID de estudiante destino inválido'),
+  body('sourceAllocations').optional().isArray({ min: 1 }),
+  body('sourceAllocations.*.feeItemId').isUUID(),
+  body('sourceAllocations.*.amountUSD').isFloat({ min: 0.01 }),
   validateRoutes,
   BalanceController.movePaymentBetweenStudents
 );

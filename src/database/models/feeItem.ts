@@ -75,3 +75,8 @@ export default class FeeItem extends Model {
   @HasMany(() => PaymentAllocation)
   declare allocations?: PaymentAllocation[];
 }
+
+export function isMigrationMarker(item: FeeItem): boolean {
+  return item.periodKey === 'LEGACY_MENSUALIDAD' &&
+    item.category === 'MENSUALIDAD' && item.metadata?.legacyMigration === true;
+}
